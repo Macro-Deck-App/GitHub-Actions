@@ -54,10 +54,10 @@ The workflow runs these jobs, in this order:
 | Job | Runner | Permissions | What it does |
 | --- | --- | --- | --- |
 | `plan` | `ubuntu-latest` | `contents: read` | Reads the manifest's entrypoints and decides which platforms are built, on which runners |
-| `build` | `ubuntu-latest`, or one per platform | `contents: read` | Builds the `.macroDeckPlugin`, runs the repository's tests, lists the dependencies |
+| `build` | `ubuntu-latest`, or one per platform | `contents: read` | Builds the `.macroDeckPlugin`, runs the repository's tests, generates the SBOM |
 | `package` | `ubuntu-latest` | none | Only with `build-per-platform`: merges the platform packages into one |
 | `stub-host` | one per platform the manifest declares | none | Runs the plugin conformance suite against the package on a disposable stub host on each platform and hands the reports to the upload |
-| `upload` | `ubuntu-latest` | `id-token: write` | Packs `build-metadata.json`, the dependency list and the conformance reports, and uploads the build to the Platform |
+| `upload` | `ubuntu-latest` | `id-token: write` | Packs `build-metadata.json`, the SBOM and the conformance reports, and uploads the build to the Platform |
 
 - **Only the upload job can authenticate.** Every step of a job with `id-token: write` can request
   the OIDC token the Platform accepts, including build scripts, MSBuild targets and tests. So nothing
@@ -104,69 +104,106 @@ that is uploaded - the one a build on a machine that could build every platform 
 Merging refuses packages that do not belong together: a different plugin or version, a manifest that
 differs beyond its `entrypoints`, a runtime identifier twice, or a shared file whose bytes differ.
 
-- The tests and the dependency list run once, on the first platform (Linux when the manifest declares
+- The tests and the SBOM run once, on the first platform (Linux when the manifest declares
   it): they are about the repository, not about a runner.
 - `upload-artifact` keeps the merged package, not the platform ones.
 - The runner per platform is the same table the stub host uses. Override it, or name one for a
   platform not in it, with `runners`: `runners: '{"osx-arm64": "macos-15"}'`.
 - One platform failing does not cancel the others, so a run shows every platform that is broken.
 
-## Dependency list
+## SBOM
 
-After building, the workflow lists the NuGet packages the plugin project restored and uploads them
-with the build as `dependencies.json`. The Creator Portal shows them per build, on the version started
-from it and to the moderator reviewing it, and the Platform's security scan reads them. Nothing has to
-be configured.
+After building, the workflow writes a software bill of materials of the plugin project - every NuGet
+package restore resolved, per target framework, transitive packages included - as
+[CycloneDX](https://cyclonedx.org/) 1.6 JSON, and uploads it with the build as `sbom.cdx.json`. The
+Creator Portal shows the packages per build, on the version started from it and to the moderator
+reviewing it, and the Platform's security scan reads them. Nothing has to be configured, and no tool
+is installed for it: the SBOM is assembled with `jq` from what the .NET SDK reports.
 
 It is required: the Platform refuses a build without it, and checks it against the dependency policy
 its System Administrators set - `MacroDeck.*` packages must be official Macro Deck packages and
-reach a minimum version, and packages no
-plugin may depend on, directly or transitively. If the project cannot be found or listed, the release
-fails with the reason, and a refusal by the policy names each offending package.
+reach a minimum version, and packages no plugin may depend on, directly or transitively. If the
+project cannot be found or listed, the release fails with the reason, and a refusal by the policy
+names each offending package.
+
+> Releases of this workflow before the SBOM sent a `dependencies.json` instead. The Platform still
+> accepts it, but the format is deprecated and support for it will be removed: move to the current
+> release.
 
 - **The project** is the one `macrodeck-build.json` publishes (the first `*.csproj`, `*.fsproj` or
   `*.vbproj` argument of a `dotnet` target), or else the only project file in `source`.
 - **Packages** come from `dotnet list package --include-transitive --format json`, per target
-  framework, so central package management and multi-targeting are covered.
-- **Vulnerabilities** come from a second call with `--vulnerable`, which needs the feeds' vulnerability
-  data (nuget.org's). If that call fails, the list is uploaded with `vulnerabilitiesChecked: false`. A
-  feed that publishes no vulnerability data reports none.
+  framework, so central package management and multi-targeting are covered. Each becomes one
+  `library` component per target framework, with a `pkg:nuget` package URL.
+- **The graph** (`dependencies`) names the plugin's direct packages under `metadata.component`, and
+  for every package the packages its own nuspec brought in, as `project.assets.json` resolved them for
+  that framework.
+- **Vulnerabilities** come from a second call with `--vulnerable`, which needs the feeds'
+  vulnerability data (nuget.org's), and become CycloneDX `vulnerabilities` with the advisory, its
+  rating and the components it affects. If that call fails, the SBOM is uploaded with
+  `macrodeck:vulnerabilitiesChecked` `false`. A feed that publishes no vulnerability data reports none.
 - **Feeds** are the configured restore sources (`project.restore.sources` of the assets file). Each
   package's own feed is read from the `.nupkg.metadata` NuGet writes into the packages folder. A folder
   inside the checkout is written relative to it (`./local-feed`); a URL loses any credentials and query
   string. No secret reaches the file.
-- **Limits.** The Platform refuses a list over 1 MiB or with more than 5,000 package references, so the
-  workflow leaves such a list out rather than fail the upload.
+- **Limits.** The Platform refuses an SBOM over 4 MiB or with more than 5,000 package references, so
+  the workflow fails the release rather than send one it would refuse.
 
 ```json
 {
-  "schemaVersion": 1,
-  "generatedBy": "Macro-Deck-App/GitHub-Actions publish-plugin.yml",
-  "sdkVersion": "10.0.101",
-  "vulnerabilitiesChecked": true,
-  "sources": ["./local-feed", "https://api.nuget.org/v3/index.json"],
-  "frameworks": [
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-10-16T06:16:47Z",
+    "tools": { "components": [{ "type": "application", "group": "Macro-Deck-App/GitHub-Actions", "name": "publish-plugin.yml" }] },
+    "component": { "type": "application", "bom-ref": "plugin", "name": "com.example.sample", "version": "1.2.0" },
+    "properties": [
+      { "name": "macrodeck:sdkVersion", "value": "10.0.101" },
+      { "name": "macrodeck:vulnerabilitiesChecked", "value": "true" },
+      { "name": "macrodeck:targetFramework", "value": "net10.0" },
+      { "name": "macrodeck:restoreSource", "value": "https://api.nuget.org/v3/index.json" }
+    ]
+  },
+  "components": [
     {
-      "framework": "net10.0",
-      "packages": [
-        {
-          "id": "Newtonsoft.Json",
-          "requestedVersion": "12.0.1",
-          "resolvedVersion": "12.0.1",
-          "direct": true,
-          "source": "https://api.nuget.org/v3/index.json",
-          "vulnerabilities": [
-            { "severity": "High", "advisoryUrl": "https://github.com/advisories/GHSA-5crp-9r3c-p9vr" }
-          ]
-        },
-        {
-          "id": "Microsoft.Extensions.Logging.Abstractions",
-          "resolvedVersion": "8.0.0",
-          "direct": false,
-          "source": "https://api.nuget.org/v3/index.json",
-          "vulnerabilities": []
-        }
+      "type": "library",
+      "bom-ref": "net10.0/pkg:nuget/Newtonsoft.Json@12.0.1",
+      "name": "Newtonsoft.Json",
+      "version": "12.0.1",
+      "scope": "required",
+      "purl": "pkg:nuget/Newtonsoft.Json@12.0.1",
+      "properties": [
+        { "name": "macrodeck:targetFramework", "value": "net10.0" },
+        { "name": "macrodeck:requestedVersion", "value": "12.0.1" },
+        { "name": "macrodeck:source", "value": "https://api.nuget.org/v3/index.json" }
       ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "net10.0/pkg:nuget/Microsoft.Extensions.Logging.Abstractions@8.0.0",
+      "name": "Microsoft.Extensions.Logging.Abstractions",
+      "version": "8.0.0",
+      "scope": "required",
+      "purl": "pkg:nuget/Microsoft.Extensions.Logging.Abstractions@8.0.0",
+      "properties": [
+        { "name": "macrodeck:targetFramework", "value": "net10.0" },
+        { "name": "macrodeck:source", "value": "https://api.nuget.org/v3/index.json" }
+      ]
+    }
+  ],
+  "dependencies": [
+    { "ref": "plugin", "dependsOn": ["net10.0/pkg:nuget/Newtonsoft.Json@12.0.1"] },
+    { "ref": "net10.0/pkg:nuget/Newtonsoft.Json@12.0.1", "dependsOn": [] },
+    { "ref": "net10.0/pkg:nuget/Microsoft.Extensions.Logging.Abstractions@8.0.0", "dependsOn": [] }
+  ],
+  "vulnerabilities": [
+    {
+      "id": "GHSA-5crp-9r3c-p9vr",
+      "ratings": [{ "severity": "high" }],
+      "advisories": [{ "url": "https://github.com/advisories/GHSA-5crp-9r3c-p9vr" }],
+      "affects": [{ "ref": "net10.0/pkg:nuget/Newtonsoft.Json@12.0.1" }]
     }
   ]
 }
@@ -174,18 +211,14 @@ fails with the reason, and a refusal by the policy names each offending package.
 
 | Field | Meaning |
 | --- | --- |
-| `schemaVersion` | `1`. A breaking change to the format gets a new number |
-| `generatedBy`, `sdkVersion` | Which workflow and .NET SDK wrote it |
-| `vulnerabilitiesChecked` | Whether the vulnerability check ran |
-| `sources` | The configured restore feeds |
-| `frameworks[].framework` | A target framework of the project |
-| `packages[].id`, `resolvedVersion` | The package and the version restore resolved |
-| `packages[].requestedVersion` | What the project asked for; direct dependencies only |
-| `packages[].direct` | Referenced by the project itself rather than by another package |
-| `packages[].source` | The feed it came from: a URL, `./path` inside the repository, or an absolute path. Omitted when unknown |
-| `packages[].vulnerabilities` | `severity` (`Low`, `Moderate`, `High`, `Critical`) and `advisoryUrl` |
+| `metadata.component` | The plugin, `bom-ref` `plugin` |
+| `metadata.properties` | `macrodeck:sdkVersion`, `macrodeck:vulnerabilitiesChecked`, and one `macrodeck:targetFramework` per target framework and `macrodeck:restoreSource` per configured feed |
+| `components[]` | One `library` per package and target framework: `name` is the package id, `version` what restore resolved, `purl` `pkg:nuget/{id}@{version}` (with `repository_url` for an `http(s)` feed other than nuget.org) |
+| `components[].properties` | `macrodeck:targetFramework`; `macrodeck:requestedVersion`, what the project asked for, for direct dependencies only; `macrodeck:source`, the feed it came from - a URL, `./path` inside the repository, or an absolute path - omitted when unknown |
+| `dependencies[]` | The plugin's entry names the direct packages; each package's entry the packages it depends on |
+| `vulnerabilities[]` | One per advisory: `ratings[].severity` (`low`, `medium`, `high`, `critical`), `advisories[].url`, and the components it `affects` |
 
-The list is trusted exactly as much as the build: it is written by this workflow, in the job the
+The SBOM is trusted exactly as much as the build: it is written by this workflow, in the job the
 plugin's own MSBuild code runs in. It helps a moderator; it is not a verified bill of materials.
 
 ## Conformance report
