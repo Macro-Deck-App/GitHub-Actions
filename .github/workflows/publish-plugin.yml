@@ -33,8 +33,8 @@
 #   stub-host  runs the conformance suite against the built package on a disposable stub host, as a
 #              matrix of one job per platform the manifest declares, each on a runner of that platform,
 #              and hands the JSON reports to the upload. Runs the plugin, holds no permission.
-#   upload     packs build-metadata.json, the SBOM and the conformance reports, one per
-#              platform, if there are any, and uploads to the Platform. Holds `id-token: write` only, checks nothing out and
+#   upload     packs build-metadata.json, the SBOM, the conformance reports, one per
+#              platform, and the test results and coverage, if there are any, and uploads to the Platform. Holds `id-token: write` only, checks nothing out and
 #              executes nothing from the repository.
 #
 # The package moves between the jobs as a workflow artifact. Its SHA-256 is recorded right after the
@@ -95,7 +95,8 @@ on:
         description: >-
           Run the repository's tests with `dotnet test` after the build. Without test-path the
           repository's only solution (*.sln or *.slnx at its root) is tested; with none, or several,
-          the step is skipped with a warning.
+          the step is skipped with a warning. The test results (TRX) and the code coverage (Cobertura)
+          are sent with the build and shown to the moderator.
         required: false
         type: boolean
         default: true
@@ -375,6 +376,13 @@ jobs:
 
       # On the first platform only. The tests cover the repository, not the runner, and running them
       # once is what a build that was not split does.
+      #
+      # The results go to the Platform with the build: a TRX file per test project and a Cobertura
+      # coverage report per test project, under tests/ and coverage/. Both come from what the .NET SDK
+      # already ships (the trx logger, and Microsoft.CodeCoverage through Microsoft.NET.Test.Sdk), so a
+      # repository needs no extra package. The Platform also reads JUnit XML and merges the coverage
+      # reports itself. Optional: a repository without tests, or one on Microsoft.Testing.Platform, sends
+      # none, and the Platform shows the moderator that none were reported.
       - name: Run the tests
         if: ${{ inputs.run-tests && matrix.primary }}
         env:
@@ -392,8 +400,102 @@ jobs:
             fi
             target="${solutions[0]}"
           fi
+
+          results="${RUNNER_TEMP}/test-results"
+          rm -rf "${results}" "${RUNNER_TEMP}/upload/tests" "${RUNNER_TEMP}/upload/coverage"
+          mkdir -p "${results}" "${RUNNER_TEMP}/upload"
+
+          # `--logger` and `--collect` are VSTest options. Under Microsoft.Testing.Platform, chosen in
+          # global.json, `dotnet test` refuses them, so the tests run as before and report nothing.
+          runner=""
+          if [ -f global.json ]; then
+            runner="$(jq -r '.test.runner // empty' global.json 2> /dev/null || true)"
+          fi
+
           echo "Testing ${target}."
-          dotnet test "${target}" -c Release
+          status=0
+          if [ "${runner}" = "Microsoft.Testing.Platform" ]; then
+            echo "::notice::The tests run on Microsoft.Testing.Platform, so no test results or coverage are sent with the build."
+            dotnet test "${target}" -c Release || status=$?
+            exit "${status}"
+          fi
+
+          # IncludeTestAssembly=False: the tests' own code is not what the coverage is about.
+          dotnet test "${target}" -c Release \
+            --results-directory "${results}" \
+            --logger trx \
+            --collect "Code Coverage;Format=cobertura;IncludeTestAssembly=False" \
+            || status=$?
+
+          # The Platform reads at most 16 of each, 16 MiB apiece; anything past that would only be refused.
+          limit=$((16 * 1024 * 1024))
+          collect() {
+            local kind="$1" extension="$2" count=0 file size
+            shift 2
+            while IFS= read -r file; do
+              [ -n "${file}" ] || continue
+              size="$(wc -c < "${file}" | tr -d ' ')"
+              if [ "${size}" -gt "${limit}" ]; then
+                echo "::warning::$(basename "${file}") is larger than 16 MiB and is not sent with the build." >&2
+                continue
+              fi
+              if [ "${count}" -ge 16 ]; then
+                echo "::warning::More than 16 ${kind} reports; only the first 16 are sent with the build." >&2
+                break
+              fi
+              count=$((count + 1))
+              mkdir -p "${RUNNER_TEMP}/upload/${kind}"
+              cp "${file}" "${RUNNER_TEMP}/upload/${kind}/${count}.${extension}"
+            done < <(find "${results}" "$@" -type f | sort)
+            echo "${count}"
+          }
+
+          trx="$(collect tests trx -maxdepth 1 -name '*.trx')"
+          # The TRX logger also copies every attachment into its own deployment directory; only the
+          # collector's originals, one directory per test project, are taken.
+          cobertura="$(collect coverage xml -mindepth 2 -maxdepth 2 -name '*.cobertura.xml')"
+
+          # Paths relative to the repository, as the Platform shows them, rather than the runner's.
+          if [ -d "${RUNNER_TEMP}/upload/coverage" ]; then
+            workspace="${GITHUB_WORKSPACE%/}/"
+            for file in "${RUNNER_TEMP}/upload/coverage"/*.xml; do
+              WORKSPACE="${workspace}" perl -pi -e 's/(filename=")\Q$ENV{WORKSPACE}\E/$1/g' "${file}"
+            done
+          fi
+
+          {
+            echo "### Tests"
+            echo
+            if [ "${trx}" -eq 0 ]; then
+              echo "No test results were written."
+            else
+              for file in "${RUNNER_TEMP}/upload/tests"/*.trx; do
+                counters="$(grep -o '<Counters [^>]*>' "${file}" | head -n 1 || true)"
+                value() { sed -n "s/.* $1=\"\([0-9]*\)\".*/\1/p" <<< "${counters}"; }
+                echo "- $(value total) tests: $(value passed) passed, $(value failed) failed, $(( $(value total) - $(value executed) )) not run"
+              done
+            fi
+            echo
+            echo "### Coverage"
+            echo
+            if [ "${cobertura}" -eq 0 ]; then
+              echo "No coverage was collected."
+            else
+              for file in "${RUNNER_TEMP}/upload/coverage"/*.xml; do
+                root="$(grep -o '<coverage [^>]*>' "${file}" | head -n 1 || true)"
+                covered="$(sed -n 's/.* lines-covered="\([0-9]*\)".*/\1/p' <<< "${root}")"
+                valid="$(sed -n 's/.* lines-valid="\([0-9]*\)".*/\1/p' <<< "${root}")"
+                if [ -n "${valid}" ] && [ "${valid}" -gt 0 ]; then
+                  echo "- ${covered} of ${valid} lines covered ($(( covered * 100 / valid )) %)"
+                fi
+              done
+              echo
+              echo "The Platform merges the reports and leaves out generated code, so its figure can differ."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "Collected ${trx} test result and ${cobertura} coverage report(s)."
+          exit "${status}"
 
       # Required. The software bill of materials of the build, as CycloneDX 1.6 JSON (sbom.cdx.json):
       # every NuGet package restore resolved, per target framework, transitive ones included, with the
@@ -614,6 +716,11 @@ jobs:
           if [ -f "${RUNNER_TEMP}/upload/sbom.cdx.json" ]; then
             cp "${RUNNER_TEMP}/upload/sbom.cdx.json" "${handoff}/"
           fi
+          for reports in tests coverage; do
+            if [ -d "${RUNNER_TEMP}/upload/${reports}" ]; then
+              cp -R "${RUNNER_TEMP}/upload/${reports}" "${handoff}/"
+            fi
+          done
           echo "name=${HANDOFF_PREFIX}-build-${RID:-all}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload the handoff
@@ -751,6 +858,13 @@ jobs:
             exit 1
           fi
           cp "${sbom}" "${handoff}/sbom.cdx.json"
+          # Test results and coverage, from the build that ran the tests, when it reported any.
+          for reports in tests coverage; do
+            directory="$(find "${PLATFORMS}" -mindepth 2 -maxdepth 2 -type d -name "${reports}" -print -quit)"
+            if [ -n "${directory}" ]; then
+              cp -R "${directory}" "${handoff}/"
+            fi
+          done
           echo "name=${HANDOFF_PREFIX}-package" >> "${GITHUB_OUTPUT}"
 
       - name: Upload the handoff
@@ -943,6 +1057,15 @@ jobs:
           fi
 
           cp "${handoff}/sbom.cdx.json" "${upload}/sbom.cdx.json"
+
+          # Optional and advisory, like the conformance reports: the Platform keeps a report it cannot
+          # read as unreadable rather than refuse the build.
+          for reports in tests coverage; do
+            if [ -d "${handoff}/${reports}" ]; then
+              cp -R "${handoff}/${reports}" "${upload}/"
+              echo "Uploading $(find "${upload}/${reports}" -type f | wc -l | tr -d ' ') ${reports} report(s)."
+            fi
+          done
 
           # Optional, and sent as the suite wrote them: the Platform never refuses a build over one, and
           # shows the moderator a report it cannot read as such. One per platform, named after it, so

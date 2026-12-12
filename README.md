@@ -57,7 +57,7 @@ The workflow runs these jobs, in this order:
 | `build` | `ubuntu-latest`, or one per platform | `contents: read` | Builds the `.macroDeckPlugin`, runs the repository's tests, generates the SBOM |
 | `package` | `ubuntu-latest` | none | Only with `build-per-platform`: merges the platform packages into one |
 | `stub-host` | one per platform the manifest declares | none | Runs the plugin conformance suite against the package on a disposable stub host on each platform and hands the reports to the upload |
-| `upload` | `ubuntu-latest` | `id-token: write` | Packs `build-metadata.json`, the SBOM and the conformance reports, and uploads the build to the Platform |
+| `upload` | `ubuntu-latest` | `id-token: write` | Packs `build-metadata.json`, the SBOM, the conformance reports, the test results and the coverage, and uploads the build to the Platform |
 
 - **Only the upload job can authenticate.** Every step of a job with `id-token: write` can request
   the OIDC token the Platform accepts, including build scripts, MSBuild targets and tests. So nothing
@@ -244,6 +244,32 @@ It is optional and advisory:
 The report comes from the job that ran the plugin, so it is trusted no further than the build. It
 tells a moderator what to look at; it decides nothing.
 
+## Test results and coverage
+
+The `build` job runs `dotnet test` with the `trx` logger and the `Code Coverage` collector in
+Cobertura format. Both ship with the .NET SDK and `Microsoft.NET.Test.Sdk`, so a test project needs no
+extra package. The results go to the Platform with the build:
+
+| Entry | Format | Content |
+| --- | --- | --- |
+| `tests/<n>.trx` | TRX (the Platform also reads [JUnit XML](https://github.com/testmoapp/junitxml) as `tests/<n>.xml`) | One per test project |
+| `coverage/<n>.xml` | [Cobertura](https://cobertura.github.io/cobertura/) XML | One per test project; file paths relative to the repository |
+
+The Platform merges the coverage reports by file and line and leaves out generated code (anything
+under `obj/`), so its figure can differ from the one in the job summary. The Creator Portal shows the
+results to the creator and to the moderator, and the coverage counts a little towards the quality
+score.
+
+- **Optional.** A repository without tests, with `run-tests: false`, or on Microsoft.Testing.Platform
+  (`"test": { "runner": "Microsoft.Testing.Platform" }` in `global.json`) uploads none. The Creator
+  Portal shows that none were reported.
+- **Limits.** At most 16 test results and 16 coverage reports, 16 MiB each, are sent; the rest is
+  left out with a warning.
+- **The test assemblies themselves** are not counted (`IncludeTestAssembly=False`).
+
+Like the SBOM, the results come from the job that runs the repository's code, so they are trusted no
+further than the build.
+
 ## Inputs
 
 | Input | Required | Description |
@@ -254,7 +280,7 @@ tells a moderator what to look at; it decides nothing.
 | `runners` | no | JSON object naming the runner that builds a runtime identifier, merged over the defaults. Defaults to `{}`. |
 | `build` | no | Build identifier; defaults to the run number. |
 | `changelog` | no | Becomes the default changelog of a release started from the build. |
-| `run-tests` | no | Runs the repository's tests after the build. Defaults to `true`. |
+| `run-tests` | no | Runs the repository's tests after the build and sends their results and coverage with it. Defaults to `true`. |
 | `test-path` | no | The solution, project or directory `dotnet test` runs; defaults to the only solution at the repository root. |
 | `run-stub-host` | no | Runs the conformance suite on a stub host before the upload and uploads its report. Defaults to `true`. |
 | `cli-version` | no | `MacroDeck.Plugin.Cli` version; defaults to the newest release carrying every command these actions use (`3.0.0-beta.11`). |
