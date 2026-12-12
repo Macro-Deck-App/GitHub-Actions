@@ -115,7 +115,7 @@ on:
         type: boolean
         default: true
       cli-version:
-        description: The MacroDeck.Plugin.Cli version to build with. Defaults to the newest prerelease.
+        description: The MacroDeck.Plugin.Cli version to build with. Defaults to the stable release setup-plugin-cli pins (3.1.2); the Platform refuses anything older than 3.0.0.
         required: false
         type: string
         default: ''
@@ -283,7 +283,7 @@ jobs:
           set -euo pipefail
           # `merge --help` is no test: an unknown command falls back to the root help and exits 0.
           if ! macrodeck-plugin --help | grep -qE '^[[:space:]]+merge[[:space:]]'; then
-            echo "::error::macrodeck-plugin $(macrodeck-plugin --version) has no merge command, so a per-platform build cannot be packaged. Set cli-version to 3.0.0-beta.11 or newer."
+            echo "::error::macrodeck-plugin $(macrodeck-plugin --version) has no merge command, so a per-platform build cannot be packaged. Set cli-version to 3.0.0 or newer, or leave it empty."
             exit 1
           fi
 
@@ -760,6 +760,13 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          # download-artifact extracts a lone matching artifact straight into the destination, pattern
+          # or not, so a build for a single platform arrives without its directory. Give it one.
+          if [ -f "${PLATFORMS}/sha256.txt" ]; then
+            handoff="$(mktemp -d "${RUNNER_TEMP}/handoff.XXXXXX")"
+            find "${PLATFORMS}" -mindepth 1 -maxdepth 1 -exec mv {} "${handoff}/" \;
+            mv "${handoff}" "${PLATFORMS}/single-platform"
+          fi
           directories=("${PLATFORMS}"/*/)
           if [ "${#directories[@]}" -eq 0 ]; then
             echo "::error::No platform packages were handed over."
