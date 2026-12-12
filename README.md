@@ -283,7 +283,7 @@ further than the build.
 | `run-tests` | no | Runs the repository's tests after the build and sends their results and coverage with it. Defaults to `true`. |
 | `test-path` | no | The solution, project or directory `dotnet test` runs; defaults to the only solution at the repository root. |
 | `run-stub-host` | no | Runs the conformance suite on a stub host before the upload and uploads its report. Defaults to `true`. |
-| `cli-version` | no | `MacroDeck.Plugin.Cli` version; defaults to the newest release carrying every command these actions use (`3.0.0-beta.11`). |
+| `cli-version` | no | `MacroDeck.Plugin.Cli` version; defaults to a pinned stable release (`3.1.2`); the Platform refuses anything older than `3.0.0`. |
 | `upload-artifact` | no | `true` also keeps the `.macroDeckPlugin` as a workflow artifact. Defaults to `false`. |
 | `artifact-name` | no | The artifact's name; defaults to the package file name. |
 | `artifact-retention-days` | no | Days to keep the artifact (1-90); `0`, the default, uses the repository setting. |
@@ -311,7 +311,7 @@ steps:
 
 | Action | Inputs | Outputs |
 | --- | --- | --- |
-| `setup-plugin-cli` | `cli-version` (defaults to `3.0.0-beta.11`), `dotnet-version` (default `10.0.x`) | |
+| `setup-plugin-cli` | `cli-version` (defaults to `3.1.2`), `dotnet-version` (default `10.0.x`) | |
 | `build-plugin` | `source` (required), `version` (written into `manifest.json` when set), `rid` (build only that runtime identifier), `output-directory` | `package-path`, `package-file-name` |
 
 There is no upload action: the Platform accepts builds only from `publish-plugin.yml`, so
